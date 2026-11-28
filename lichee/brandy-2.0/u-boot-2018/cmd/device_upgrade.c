@@ -16,6 +16,8 @@
 #include <device_upgrade.h>
 #include <kocom_boot.h>
 #include <upgrade_jffs2.h>
+#include <fs.h>
+#include <mmc.h>
 
 #define PACKAGE_LIMIT (12U * 1024U * 1024U)
 #define HEADER_LIMIT 65536U
@@ -242,112 +244,234 @@ static void recovery_required(void)
     for (;;) { WATCHDOG_RESET(); mdelay(500); }
 }
 
-int device_upgrade_internal(void)
+struct upgrade_request {
+    char id[65], hash[65], card[33];
+    unsigned int size;
+    int cloud, sd;
+};
+
+static int parse_request(const void *data, unsigned int size, struct upgrade_request *request)
+{
+    char line[96], *end;
+    unsigned char digest[32];
+    unsigned int pos = 0;
+    memset(request, 0, sizeof(*request));
+    if (next_line(data, size, &pos, line, sizeof(line))) return -EINVAL;
+    request->cloud = !strcmp(line, "DEVICE-UPGRADE-2");
+    if (!request->cloud && strcmp(line, "DEVICE-UPGRADE-1")) return -EINVAL;
+    if (next_line(data, size, &pos, request->id, sizeof(request->id)) || hex_bytes(request->id, digest, 32) ||
+        next_line(data, size, &pos, request->hash, sizeof(request->hash)) || hex_bytes(request->hash, digest, 32) ||
+        next_line(data, size, &pos, line, sizeof(line)) || !*line || strlen(line) > 8) return -EINVAL;
+    for (end = line; *end; ++end) if (!isdigit(*end)) return -EINVAL;
+    request->size = simple_strtoul(line, &end, 10);
+    if (*end || request->size < 1024 || request->size > PACKAGE_LIMIT) return -EINVAL;
+    if (request->cloud) {
+        if (next_line(data, size, &pos, line, sizeof(line))) return -EINVAL;
+        request->sd = !strcmp(line, "sdcard");
+        if (!request->sd && strcmp(line, "internal")) return -EINVAL;
+        if (next_line(data, size, &pos, request->card, sizeof(request->card))) return -EINVAL;
+        if (request->sd ? hex_bytes(request->card, digest, 16) : strcmp(request->card, "-")) return -EINVAL;
+    }
+    return pos == size ? 0 : -EINVAL;
+}
+
+static int load_sd_package(const struct upgrade_request *request, void **data, unsigned int *size)
+{
+    char path[96], card[33];
+    loff_t length, received;
+    struct mmc *mmc;
+    int i;
+    *data = NULL;
+    *size = 0;
+    if (run_command("sunxi_card0_probe", 0)) return -ENODEV;
+    mmc = find_mmc_device(0);
+    if (!mmc) return -ENODEV;
+    for (i = 0; i < 4; ++i) sprintf(card + i * 8, "%08x", mmc->cid[i]);
+    if (strcmp(card, request->card)) return -ENODEV;
+    snprintf(path, sizeof(path), "/.cloud-ota/%s.img", request->id);
+    if (fs_set_blk_dev("mmc", "0:1", FS_TYPE_FAT) || fs_size(path, &length) || length != request->size)
+        return -EINVAL;
+    *data = memalign(ARCH_DMA_MINALIGN, ALIGN(request->size, 512));
+    if (!*data) return -ENOMEM;
+    if (fs_set_blk_dev("mmc", "0:1", FS_TYPE_FAT) ||
+        fs_read(path, (ulong)*data, 0, request->size, &received) || received != request->size) {
+        free(*data);
+        *data = NULL;
+        return -EIO;
+    }
+    *size = request->size;
+    return 0;
+}
+
+static int run_upgrade(int cloud_only)
 {
     struct upgrade_jffs2 *fs = NULL;
     struct upgrade_part parts[PART_LIMIT];
-    void *request = NULL, *package = NULL;
-    unsigned int request_size = 0, package_size = 0, pos = 0, expected, base;
-    char line[96], id[65], hash[65], *end;
-    unsigned char expected_hash[32], actual_hash[32], id_bytes[32];
+    struct upgrade_request request;
+    void *text = NULL, *package = NULL;
+    unsigned int text_size = 0, package_size = 0, base;
+    unsigned char expected_hash[32], actual_hash[32];
     const char *previous_id, *previous_hash, *previous_status;
-    int count, rc, owned = 0;
-    int interrupted;
+    int count, rc, owned = 0, interrupted;
     previous_status = env_get(STATUS_ENV);
     interrupted = previous_status && (!strcmp(previous_status, "writing") || !strcmp(previous_status, "failed"));
     rc = upgrade_jffs2_open(&fs);
     if (rc) {
-        if (interrupted) recovery_required();
+        if (interrupted && !cloud_only) recovery_required();
         return 0;
     }
-    rc = upgrade_jffs2_load(fs, "pending", &request, &request_size, 256);
+    rc = upgrade_jffs2_load(fs, "pending", &text, &text_size, 256);
     if (rc == -ENOENT) {
-        if (interrupted) recovery_required();
+        if (interrupted && !cloud_only) recovery_required();
         goto out;
     }
     owned = 1;
-    if (rc || next_line(request, request_size, &pos, line, sizeof(line)) ||
-        strcmp(line, "DEVICE-UPGRADE-1") ||
-        next_line(request, request_size, &pos, id, sizeof(id)) || hex_bytes(id, id_bytes, 32) ||
-        next_line(request, request_size, &pos, hash, sizeof(hash)) || hex_bytes(hash, expected_hash, 32) ||
-        next_line(request, request_size, &pos, line, sizeof(line)) || pos != request_size) {
-        printf("internal upgrade: invalid request; no flash writes\n");
-        if (interrupted) recovery_required();
-        goto out;
-    }
-    if (!*line || strlen(line) > 8) {
-        if (interrupted) recovery_required();
-        goto out;
-    }
-    for (end = line; *end; ++end) {
-        if (!isdigit(*end)) {
-            if (interrupted) recovery_required();
+    if (rc || parse_request(text, text_size, &request)) {
+        if (cloud_only && (rc || text_size < 17 || memcmp(text, "DEVICE-UPGRADE-2\n", 17))) {
+            owned = 0;
             goto out;
         }
-    }
-    expected = simple_strtoul(line, &end, 10);
-    if (*end || expected < 1024 || expected > PACKAGE_LIMIT) {
+        printf("device upgrade: invalid request; no flash writes\n");
         if (interrupted) recovery_required();
         goto out;
     }
+    if (cloud_only && !request.cloud) { owned = 0; goto out; }
     previous_id = env_get(REQUEST_ENV);
     previous_hash = env_get(HASH_ENV);
-    if (interrupted && (!previous_id || !previous_hash || strcmp(previous_id, id) || strcmp(previous_hash, hash)))
+    if (previous_id && previous_hash && previous_status && !strcmp(previous_id, request.id) &&
+        !strcmp(previous_hash, request.hash) && !strcmp(previous_status, "superseded")) {
+        owned = 0;
+        goto out;
+    }
+    if (interrupted && (!previous_id || !previous_hash || strcmp(previous_id, request.id) || strcmp(previous_hash, request.hash)))
         recovery_required();
     previous_status = env_get(STATUS_ENV);
-    if (previous_id && previous_hash && previous_status && !strcmp(previous_id, id) &&
-        !strcmp(previous_hash, hash) && (!strcmp(previous_status, "complete") ||
-                                       !strcmp(previous_status, "superseded") || !strcmp(previous_status, "invalid")))
-        goto out;
-    rc = upgrade_jffs2_load(fs, "package.img", &package, &package_size, expected);
+    if (previous_id && previous_hash && previous_status && !strcmp(previous_id, request.id) &&
+        !strcmp(previous_hash, request.hash) && (!strcmp(previous_status, "complete") ||
+        !strcmp(previous_status, "superseded") || !strcmp(previous_status, "invalid"))) goto out;
+    if (request.sd) {
+        upgrade_jffs2_close(fs);
+        fs = NULL;
+        rc = load_sd_package(&request, &package, &package_size);
+    } else rc = upgrade_jffs2_load(fs, "package.img", &package, &package_size, request.size);
     upgrade_jffs2_close(fs);
     fs = NULL;
-    if (!rc && package_size == expected) {
+    if (!rc && package_size == request.size) {
+        hex_bytes(request.hash, expected_hash, 32);
         sha256_csum_wd(package, package_size, actual_hash, IO_SIZE);
         rc = memcmp(expected_hash, actual_hash, 32) ? -EINVAL :
              package_check(package, package_size, parts, &count, &base);
+        if (!rc && request.cloud) {
+            int i, has_app = 0;
+            for (i = 0; i < count; ++i) if (!strcmp(parts[i].name, "app")) has_app = 1;
+            if (!has_app) rc = -EINVAL;
+        }
     } else rc = -EINVAL;
     if (rc) {
         if (interrupted) recovery_required();
-        save_result(id, hash, "invalid");
-        printf("internal upgrade: validation failed; no flash writes\n");
+        save_result(request.id, request.hash, "invalid");
+        printf("device upgrade: source unavailable or validation failed; no flash writes\n");
         goto out;
     }
-    if (kocom_boot_ota_begin() || save_result(id, hash, "writing")) {
-        printf("internal upgrade: cannot save intent; no partition writes\n");
+    if (kocom_boot_ota_begin() || save_result(request.id, request.hash, "writing")) {
+        printf("device upgrade: cannot save intent; no partition writes\n");
         if (interrupted) recovery_required();
         goto out;
     }
     sprite_cartoon_create(2);
     sprite_cartoon_upgrade(10);
     rc = write_parts(package, parts, count, base);
-    if (!rc) rc = save_result(id, hash, "complete");
+    if (!rc) rc = save_result(request.id, request.hash, "complete");
     if (rc) {
-        save_result(id, hash, "failed");
-        printf("internal upgrade failed; package retained. Restart to retry, or use SD recovery.\n");
+        save_result(request.id, request.hash, "failed");
         recovery_required();
     }
-    if (kocom_boot_ota_complete(hash))
+    if (kocom_boot_ota_complete(request.hash))
         printf("boot reason: OTA completion handoff unavailable\n");
     sprite_cartoon_upgrade(100);
-    printf("internal upgrade: verified; restarting\n");
+    printf("device upgrade: verified; restarting\n");
     run_command("reset", 0);
 out:
     free(package);
-    free(request);
+    free(text);
     upgrade_jffs2_close(fs);
     return owned;
 }
 
+int device_upgrade_internal(void) { return run_upgrade(0); }
+int device_upgrade_cloud(void) { return run_upgrade(1); }
+
 static unsigned int sd_checked_parts;
-static int sd_recovery_incomplete;
+static int sd_recovery_incomplete, sd_full_active;
+static char sd_override_id[65], sd_override_hash[65];
 
 void device_upgrade_sd_begin(void)
 {
     const char *state = env_get(STATUS_ENV);
     sd_checked_parts = 0;
+    sd_full_active = 0;
+    sd_override_id[0] = sd_override_hash[0] = 0;
     /* Capture before an SD package can replace env itself. */
     sd_recovery_incomplete = state && (!strcmp(state, "writing") || !strcmp(state, "failed"));
+}
+
+int device_upgrade_sd_override_needed(void)
+{
+    struct upgrade_jffs2 *fs = NULL;
+    struct upgrade_request request;
+    void *text = NULL;
+    unsigned int size = 0;
+    const char *id = env_get(REQUEST_ENV), *hash = env_get(HASH_ENV), *status = env_get(STATUS_ENV);
+    int needed = sd_recovery_incomplete;
+    if (!upgrade_jffs2_open(&fs) && !upgrade_jffs2_load(fs, "pending", &text, &size, 256) &&
+        size >= 17 && !memcmp(text, "DEVICE-UPGRADE-2\n", 17)) {
+        needed = 1;
+        if (!parse_request(text, size, &request) && id && hash && status &&
+            !strcmp(id, request.id) && !strcmp(hash, request.hash) && !strcmp(status, "superseded")) needed = 0;
+    }
+    free(text);
+    upgrade_jffs2_close(fs);
+    return needed;
+}
+
+void device_upgrade_sd_full_begin(void)
+{
+    struct upgrade_jffs2 *fs = NULL;
+    struct upgrade_request request;
+    void *text = NULL;
+    unsigned int size = 0;
+    sd_full_active = 1;
+    if (!upgrade_jffs2_open(&fs) && !upgrade_jffs2_load(fs, "pending", &text, &size, 256) &&
+        !parse_request(text, size, &request)) {
+        strcpy(sd_override_id, request.id);
+        strcpy(sd_override_hash, request.hash);
+    }
+    free(text);
+    upgrade_jffs2_close(fs);
+}
+
+int device_upgrade_sd_full_active(void)
+{
+    return sd_full_active && (sd_override_id[0] || sd_recovery_incomplete);
+}
+
+int device_upgrade_sd_full_ready(void)
+{
+    return device_upgrade_sd_full_active() && sd_checked_parts != 31U ? -EINVAL : 0;
+}
+
+int device_upgrade_sd_full_complete(void)
+{
+    if (!sd_full_active) return 0;
+    if (!sd_override_id[0] && !sd_recovery_incomplete) return 0;
+    if (device_upgrade_sd_full_ready()) return -EINVAL;
+    if (sd_override_id[0]) return save_result(sd_override_id, sd_override_hash, "superseded");
+    return device_upgrade_sd_complete() || env_save() ? -EIO : 0;
+}
+
+void device_upgrade_sd_abort(void)
+{
+    if (sd_recovery_incomplete || sd_full_active) recovery_required();
 }
 
 int device_upgrade_sd_recovery_required(void)
@@ -376,10 +500,8 @@ int device_upgrade_sd_complete(void)
 {
     struct upgrade_jffs2 *fs = NULL;
     void *request = NULL;
-    unsigned int size = 0, pos = 0;
-    char line[96], id[65], hash[65], *end;
-    unsigned char bytes[32];
-    unsigned int expected;
+    unsigned int size = 0;
+    struct upgrade_request parsed;
     int rc;
     if (device_upgrade_sd_ready()) return -EINVAL;
     rc = upgrade_jffs2_open(&fs);
@@ -394,17 +516,9 @@ int device_upgrade_sd_complete(void)
          * rather than lose the identity needed to retire the old internal pkg. */
         if (rc) goto out;
         rc = -EINVAL;
-        if (next_line(request, size, &pos, line, sizeof(line)) ||
-            strcmp(line, "DEVICE-UPGRADE-1") ||
-            next_line(request, size, &pos, id, sizeof(id)) || hex_bytes(id, bytes, 32) ||
-            next_line(request, size, &pos, hash, sizeof(hash)) || hex_bytes(hash, bytes, 32) ||
-            next_line(request, size, &pos, line, sizeof(line)) || pos != size ||
-            !*line || strlen(line) > 8) goto out;
-        for (end = line; *end; ++end) if (!isdigit(*end)) goto out;
-        expected = simple_strtoul(line, &end, 10);
-        if (*end || expected < 1024 || expected > PACKAGE_LIMIT) goto out;
-        rc = env_set(REQUEST_ENV, id);
-        if (!rc) rc = env_set(HASH_ENV, hash);
+        if (parse_request(request, size, &parsed)) goto out;
+        rc = env_set(REQUEST_ENV, parsed.id);
+        if (!rc) rc = env_set(HASH_ENV, parsed.hash);
     }
     if (!rc) rc = env_set(STATUS_ENV, "superseded");
 out:
@@ -421,6 +535,7 @@ void device_upgrade_fdt(void *blob)
     if (chosen < 0) return;
     /* Capability comes from the bootloader actually running, not an APP guess. */
     fdt_setprop_string(blob, chosen, "device-upgrade,internal-upgrade", "1");
+    fdt_setprop_string(blob, chosen, "device-upgrade,cloud-sources", "2");
     if (id && strlen(id) == 64 && hash && strlen(hash) == 64 && status) {
         fdt_setprop_string(blob, chosen, "device-upgrade,upgrade-request", id);
         fdt_setprop_string(blob, chosen, "device-upgrade,upgrade-sha256", hash);

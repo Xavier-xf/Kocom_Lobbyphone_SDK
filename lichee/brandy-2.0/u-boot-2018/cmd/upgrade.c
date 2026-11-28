@@ -413,6 +413,16 @@ static int boot_package_identity(char *file, char *buffer, char digest[65]) {
     return 0;
 }
 
+#ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
+static int cloud_recovery_selected(void) {
+    char marker[20];
+    const char *expected = "CLOUD-OTA-RECOVERY\n";
+    if (!check_firmware_exist("CLOUD_OTA_RECOVERY")) return 0;
+    return fat_fs_read("CLOUD_OTA_RECOVERY", marker, 0, sizeof(marker)) == strlen(expected) &&
+           !memcmp(marker, expected, strlen(expected));
+}
+#endif
+
 int do_sd_upgrade(cmd_tbl_t* cmdtp, int flag, int argc, char* const argv[]) {
 	char* buffer = NULL;
 	char* upgrade_filename = NULL;
@@ -420,9 +430,13 @@ int do_sd_upgrade(cmd_tbl_t* cmdtp, int flag, int argc, char* const argv[]) {
 	char boot_digest[65] = { 0 };
 	long read_len = 0, firmware_base = 0, offset = 0, upgrade_total = 0;
 	long progress = 0;
+	int recovery = argc == 2 && !strcmp(argv[1], "recovery");
+	if (argc > 2 || (argc > 1 && !recovery)) return CMD_RET_USAGE;
 	kocom_boot_init();
 #ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
 	device_upgrade_sd_begin();
+	if (!recovery && cloud_recovery_selected() && device_upgrade_sd_override_needed()) recovery = 1;
+	if (!recovery && device_upgrade_cloud()) return 0;
 #endif
 	upgrade_filename = env_get(ENV_FIRMWARE_NAME);
 	if (upgrade_filename == NULL) {
@@ -434,10 +448,18 @@ int do_sd_upgrade(cmd_tbl_t* cmdtp, int flag, int argc, char* const argv[]) {
 	buffer =(char *)0x45000000;// (char*)env_get_hex("loadaddr", 0x80008000);
 	if(!check_firmware_exist(upgrade_filename)){
 		if(check_firmware_exist(FULL_FIRMWARE)){
-			return run_command("auto_update_check 1",0);
+#ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
+            device_upgrade_sd_full_begin();
+#endif
+            int result = run_command("auto_update_check 1", 0);
+#ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
+            device_upgrade_sd_abort();
+#endif
+            return result;
 		}
 #ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
-		device_upgrade_internal();
+		if (recovery) device_upgrade_sd_abort();
+		else device_upgrade_internal();
 #endif
 		return 0;
 	}
@@ -450,7 +472,7 @@ int do_sd_upgrade(cmd_tbl_t* cmdtp, int flag, int argc, char* const argv[]) {
 	printf("check firmware version\n");
 	int version_changed = firmware_version_compare(buffer, new_version, sizeof(new_version));
 	if (version_changed < 0) goto sd_rejected;
-	if (version_changed == 0
+	if (version_changed == 0 && !recovery
 #ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
 	    && !device_upgrade_sd_recovery_required()
 #endif
@@ -523,20 +545,16 @@ int do_sd_upgrade(cmd_tbl_t* cmdtp, int flag, int argc, char* const argv[]) {
 	}
 sd_rejected:
 #ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
-	device_upgrade_internal();
+	if (recovery) device_upgrade_sd_abort();
+	else device_upgrade_internal();
 #endif
 	return 0;
 }
 U_BOOT_CMD(
 	sd_upgrade, 2, 0, do_sd_upgrade,
 	"upgrade file from a dos filesystem",
-	"<interface> [<dev[:part]>]  <addr> <filename> [bytes [pos]]\n"
-	"    - Load binary file 'filename' from 'dev' on 'interface'\n"
-	"      to address 'addr' from dos filesystem.\n"
-	"      'pos' gives the file position to start loading from.\n"
-	"      If 'pos' is omitted, 0 is used. 'pos' requires 'bytes'.\n"
-	"      'bytes' gives the size to load. If 'bytes' is 0 or omitted,\n"
-	"      the load stops on end of file.\n"
-	"      If either 'pos' or 'bytes' are not aligned to\n"
-	"      ARCH_DMA_MINALIGN then a misaligned buffer warning will\n"
-	"      be printed and performance will suffer for the load.");
+	"[recovery]\n"
+	"    - Install the SD package; cloud requests normally take priority.\n"
+	"      'recovery' explicitly overrides a cloud request.\n"
+	"      A CLOUD_OTA_RECOVERY file containing CLOUD-OTA-RECOVERY and LF\n"
+	"      selects recovery while a cloud task or interrupted write remains.");

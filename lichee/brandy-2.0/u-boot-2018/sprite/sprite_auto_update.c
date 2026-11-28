@@ -29,6 +29,10 @@
 #include <usb.h>
 #include "./cartoon/sprite_cartoon.h"
 #include "fdt_support.h"
+#ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
+#include <device_upgrade.h>
+#include <environment.h>
+#endif
 
 DECLARE_GLOBAL_DATA_PTR;
 
@@ -598,6 +602,9 @@ static int auto_update_deal_part(sunxi_download_info *dl_map)
 			}
 		}
 		//sprite_cartoon_upgrade(10 + rate * (i + 1));
+#ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
+        device_upgrade_sd_checked((const char *)part_info->name);
+#endif
 		tick_printf("successed in download part %s\n", part_info->name);
 	}
 	ret = 0;
@@ -764,6 +771,18 @@ int sunxi_auto_update_main(void)
 		goto out;
 	}
 	__dump_dlmap(dl_map);
+#ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
+    if (device_upgrade_sd_full_active()) {
+        unsigned int i;
+        for (i = 0; i < dl_map->download_count; ++i)
+            device_upgrade_sd_checked((const char *)dl_map->one_part_info[i].name);
+        if (device_upgrade_sd_full_ready()) {
+            printf("SD full recovery must include app, resource, rootfs, boot and logo; no flash writes\n");
+            ret = -1;
+            goto out;
+        }
+    }
+#endif
 
 	//fetch mbr iterm
 	tick_printf("fetch mbr\n");
@@ -820,6 +839,12 @@ int sunxi_auto_update_main(void)
 		goto out;
 	}
 	tick_printf("successed in downloading boot0\n");
+#ifdef CONFIG_SUNXI_INTERNAL_UPGRADE
+    if (device_upgrade_sd_full_active() && (env_load() || device_upgrade_sd_full_complete())) {
+        printf("SD full recovery result not durable; keep recovery card inserted\n");
+        while (1) mdelay(500);
+    }
+#endif
 	while(1){
 		sprite_cartoon_upgrade(100);
 		mdelay(500);
